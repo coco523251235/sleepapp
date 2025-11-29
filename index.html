@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>極簡睡眠 App</title>
+    <!-- 載入 Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- 載入 Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- 載入 Tone.js 聲音處理函式庫 -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.min.js"></script>
+    <style>
+        /* 使用 Inter 字體 */
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            transition: background-color 0.5s;
+        }
+        /* 自定義滾動條，讓其不那麼突兀 */
+        #historyContainer::-webkit-scrollbar {
+            width: 4px;
+        }
+        #historyContainer::-webkit-scrollbar-thumb {
+            background-color: #4a5568;
+            border-radius: 2px;
+        }
+    </style>
+</head>
+<body class="bg-gray-900 text-white min-h-screen flex flex-col items-center p-4">
+
+    <!-- 主容器 -->
+    <div id="app" class="w-full max-w-sm mx-auto flex flex-col gap-6">
+
+        <!-- 標題與狀態 -->
+        <header class="text-center pt-8 pb-4">
+            <h1 class="text-4xl font-extrabold text-indigo-400">睡眠時光</h1>
+            <p id="statusDisplay" class="mt-2 text-lg font-medium text-gray-400">您目前未在追蹤睡眠。</p>
+        </header>
+
+        <!-- 主要控制區塊 -->
+        <div class="bg-gray-800 p-6 rounded-3xl shadow-2xl flex flex-col gap-8">
+            
+            <!-- 睡眠追蹤按鈕 -->
+            <button id="mainActionButton" class="w-full py-5 rounded-xl font-bold text-lg shadow-lg transition duration-300 ease-in-out transform hover:scale-[1.02] bg-indigo-600 hover:bg-indigo-700 text-white flex items-center justify-center gap-3">
+                <i data-lucide="moon-star" class="w-6 h-6"></i>
+                <span>開始睡眠追蹤</span>
+            </button>
+
+            <!-- 白噪音控制 -->
+            <div class="flex flex-col items-center">
+                <label for="noiseVolume" class="text-sm font-semibold mb-2 text-gray-300">助眠白噪音</label>
+                <div class="flex items-center w-full gap-3">
+                    <button id="soundButton" class="p-3 rounded-full bg-gray-700 hover:bg-gray-600 transition duration-200">
+                        <i id="soundIcon" data-lucide="volume-x" class="w-6 h-6 text-gray-400"></i>
+                    </button>
+                    <input type="range" id="noiseVolume" min="-60" max="-10" value="-30" class="w-full h-2 bg-gray-600 rounded-lg appearance-none cursor-pointer range-lg">
+                </div>
+            </div>
+
+            <!-- 當前睡眠時長顯示 -->
+            <div id="timerDisplay" class="text-center text-5xl font-mono font-extrabold text-pink-400 hidden">
+                00:00:00
+            </div>
+
+        </div>
+
+        <!-- 睡眠歷史紀錄 -->
+        <div class="mt-4">
+            <h2 class="text-xl font-semibold mb-3 text-gray-200">過去的睡眠紀錄</h2>
+            <div id="historyContainer" class="max-h-60 overflow-y-auto bg-gray-800 rounded-xl p-4 flex flex-col gap-2">
+                <!-- 紀錄將透過 JavaScript 插入此處 -->
+                <p id="noHistory" class="text-gray-500 text-center py-4">目前沒有紀錄。</p>
+            </div>
+            <button id="clearHistoryButton" class="w-full mt-3 py-2 text-sm text-red-400 hover:text-red-300 transition duration-200 font-medium">
+                清除所有紀錄
+            </button>
+        </div>
+
+    </div>
+
+    <script>
+        // --- 全域變數與 Tone.js 設定 ---
+        
+        // 確保 Lucide icons 能夠被渲染
+        lucide.createIcons();
+
+        // Firebase 相關全域變數 (PWA 模式下暫時使用 localStorage)
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'sleep-tracker-default';
+        // const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        // 這裡我們專注於單檔案 PWA 體驗，暫時不使用 Firestore。
+
+        // Tone.js 白噪音產生器
+        let noise;
+        let isSoundPlaying = false;
+
+        // 睡眠追蹤狀態
+        let isSleeping = false;
+        let sleepStartTime = null;
+        let timerInterval = null;
+
+        // DOM 元素引用
+        const mainActionButton = document.getElementById('mainActionButton');
+        const statusDisplay = document.getElementById('statusDisplay');
+        const soundButton = document.getElementById('soundButton');
+        const soundIcon = document.getElementById('soundIcon');
+        const noiseVolume = document.getElementById('noiseVolume');
+        const historyContainer = document.getElementById('historyContainer');
+        const noHistory = document.getElementById('noHistory');
+        const timerDisplay = document.getElementById('timerDisplay');
+        const clearHistoryButton = document.getElementById('clearHistoryButton');
+
+
+        // --- Helper 函式 ---
+
+        /**
+         * 從 localStorage 讀取睡眠紀錄
+         * @returns {Array} 睡眠紀錄陣列
+         */
+        function loadSleepHistory() {
+            try {
+                const history = localStorage.getItem('sleepHistory');
+                return history ? JSON.parse(history) : [];
+            } catch (error) {
+                console.error("無法讀取睡眠紀錄:", error);
+                return [];
+            }
+        }
+
+        /**
+         * 儲存睡眠紀錄到 localStorage
+         * @param {Array} history 睡眠紀錄陣列
+         */
+        function saveSleepHistory(history) {
+            try {
+                localStorage.setItem('sleepHistory', JSON.stringify(history));
+            } catch (error) {
+                console.error("無法儲存睡眠紀錄:", error);
+            }
+        }
+
+        /**
+         * 將秒數轉換為 HH:MM:SS 格式
+         * @param {number} totalSeconds 總秒數
+         * @returns {string} HH:MM:SS 格式字串
+         */
+        function formatDuration(totalSeconds) {
+            const hours = Math.floor(totalSeconds / 3600);
+            const minutes = Math.floor((totalSeconds % 3600) / 60);
+            const seconds = totalSeconds % 60;
+            return [hours, minutes, seconds]
+                .map(unit => unit.toString().padStart(2, '0'))
+                .join(':');
+        }
+
+        // --- 介面渲染函式 ---
+
+        /**
+         * 更新主按鈕和狀態文字
+         */
+        function updateUI() {
+            if (isSleeping) {
+                mainActionButton.innerHTML = '<i data-lucide="sun" class="w-6 h-6"></i><span>停止追蹤 (我醒了)</span>';
+                mainActionButton.classList.remove('bg-indigo-600', 'hover:bg-indigo-700');
+                mainActionButton.classList.add('bg-pink-600', 'hover:bg-pink-700');
+                statusDisplay.textContent = '追蹤中... 祝您有個好夢！';
+                timerDisplay.classList.remove('hidden');
+                document.body.classList.add('bg-gray-800'); // 背景微調
+            } else {
+                mainActionButton.innerHTML = '<i data-lucide="moon-star" class="w-6 h-6"></i><span>開始睡眠追蹤</span>';
+                mainActionButton.classList.remove('bg-pink-600', 'hover:bg-pink-700');
+                mainActionButton.classList.add('bg-indigo-600', 'hover:bg-indigo-700');
+                statusDisplay.textContent = '您目前未在追蹤睡眠。';
+                timerDisplay.classList.add('hidden');
+                timerDisplay.textContent = '00:00:00';
+                document.body.classList.remove('bg-gray-800');
+                document.body.classList.add('bg-gray-900');
+            }
+            // 確保圖標更新
+            lucide.createIcons();
+        }
+
+        /**
+         * 渲染睡眠歷史紀錄列表
+         */
+        function renderHistory() {
+            const history = loadSleepHistory();
+            historyContainer.innerHTML = ''; // 清空舊內容
+            
+            if (history.length === 0) {
+                noHistory.classList.remove('hidden');
+                historyContainer.appendChild(noHistory);
+                return;
+            }
+
+            noHistory.classList.add('hidden');
+
+            // 按時間倒序排列
+            history.sort((a, b) => new Date(b.start) - new Date(a.start));
+
+            history.forEach(session => {
+                const start = new Date(session.start);
+                const end = new Date(session.end);
+                const durationSeconds = (end.getTime() - start.getTime()) / 1000;
+                const durationFormatted = formatDuration(durationSeconds);
+
+                const item = document.createElement('div');
+                item.className = 'bg-gray-700 p-3 rounded-lg flex justify-between items-center';
+                item.innerHTML = `
+                    <div>
+                        <p class="text-sm font-semibold text-gray-100">${start.toLocaleDateString('zh-TW', { month: 'numeric', day: 'numeric' })} 晚間</p>
+                        <p class="text-xs text-gray-400">
+                            ${start.toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' })}
+                            <i data-lucide="arrow-right" class="inline w-3 h-3 mx-1"></i>
+                            ${end.toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' })}
+                        </p>
+                    </div>
+                    <div class="text-right">
+                        <p class="text-xl font-bold text-indigo-300">${durationFormatted}</p>
+                        <p class="text-xs text-gray-400">總時長</p>
+                    </div>
+                `;
+                historyContainer.appendChild(item);
+            });
+            // 重新渲染 Lucide icons
+            lucide.createIcons();
+        }
+
+        // --- 核心邏輯函式 ---
+
+        /**
+         * 啟動/停止睡眠追蹤
+         */
+        function toggleSleepTracking() {
+            // 必須在用戶點擊後才能啟動 AudioContext
+            if (Tone.context.state !== 'running') {
+                Tone.start();
+            }
+
+            if (!isSleeping) {
+                // 開始睡眠
+                isSleeping = true;
+                sleepStartTime = new Date().getTime();
+                
+                // 儲存狀態到 Session Storage
+                sessionStorage.setItem('isSleeping', 'true');
+                sessionStorage.setItem('sleepStartTime', sleepStartTime);
+
+                startTimer();
+                updateUI();
+                
+            } else {
+                // 停止睡眠
+                isSleeping = false;
+                const sleepEndTime = new Date().getTime();
+
+                // 停止計時器
+                clearInterval(timerInterval);
+
+                // 計算並儲存紀錄
+                const history = loadSleepHistory();
+                history.push({
+                    start: new Date(sleepStartTime).toISOString(),
+                    end: new Date(sleepEndTime).toISOString()
+                });
+                saveSleepHistory(history);
+
+                // 清除 Session Storage
+                sessionStorage.removeItem('isSleeping');
+                sessionStorage.removeItem('sleepStartTime');
+                sleepStartTime = null;
+
+                // 停止聲音（如果正在播放）
+                if (isSoundPlaying) {
+                    toggleSound();
+                }
+
+                updateUI();
+                renderHistory();
+            }
+        }
+
+        /**
+         * 啟動計時器，每秒更新時長
+         */
+        function startTimer() {
+            if (timerInterval) clearInterval(timerInterval);
+
+            timerInterval = setInterval(() => {
+                if (isSleeping && sleepStartTime) {
+                    const elapsedMs = new Date().getTime() - sleepStartTime;
+                    const elapsedSeconds = Math.floor(elapsedMs / 1000);
+                    timerDisplay.textContent = formatDuration(elapsedSeconds);
+                }
+            }, 1000);
+        }
+
+        // --- Tone.js 聲音控制 ---
+
+        /**
+         * 初始化白噪音產生器
+         */
+        function initNoise() {
+            if (!noise) {
+                // 使用白噪音產生器
+                noise = new Tone.Noise("white").toDestination();
+                // 設置初始音量並連接到音量控制
+                noise.volume.value = parseFloat(noiseVolume.value);
+                noise.volume.rampTo(parseFloat(noiseVolume.value), 0.1);
+                noise.loop = true;
+            }
+        }
+
+        /**
+         * 啟動/停止白噪音
+         */
+        function toggleSound() {
+            // 必須在用戶點擊後才能啟動 AudioContext
+            if (Tone.context.state !== 'running') {
+                Tone.start();
+            }
+
+            initNoise(); // 確保 noise 已初始化
+
+            if (!isSoundPlaying) {
+                // 播放聲音
+                noise.start();
+                isSoundPlaying = true;
+                soundIcon.setAttribute('data-lucide', 'volume-2');
+                soundButton.classList.add('bg-indigo-500', 'text-white');
+                soundButton.classList.remove('bg-gray-700', 'hover:bg-gray-600');
+            } else {
+                // 停止聲音
+                noise.stop();
+                isSoundPlaying = false;
+                soundIcon.setAttribute('data-lucide', 'volume-x');
+                soundButton.classList.remove('bg-indigo-500', 'text-white');
+                soundButton.classList.add('bg-gray-700', 'hover:bg-gray-600');
+            }
+            // 重新渲染 Lucide icons
+            lucide.createIcons();
+        }
+
+        /**
+         * 調整白噪音音量
+         */
+        function adjustVolume(event) {
+            initNoise(); // 確保 noise 已初始化
+            // Tone.js 使用分貝 (dB) 作為音量單位
+            const volumeDb = parseFloat(event.target.value);
+            noise.volume.rampTo(volumeDb, 0.05);
+        }
+
+        // --- 事件監聽器與初始化 ---
+
+        /**
+         * 檢查是否有未完成的睡眠紀錄
+         */
+        function checkSessionState() {
+            const sleeping = sessionStorage.getItem('isSleeping') === 'true';
+            const startTime = sessionStorage.getItem('sleepStartTime');
+
+            if (sleeping && startTime) {
+                isSleeping = true;
+                sleepStartTime = parseInt(startTime, 10);
+                startTimer();
+                updateUI();
+            } else {
+                updateUI();
+            }
+            renderHistory();
+        }
+
+
+        // 添加事件監聽
+        mainActionButton.addEventListener('click', toggleSleepTracking);
+        soundButton.addEventListener('click', toggleSound);
+        noiseVolume.addEventListener('input', adjustVolume);
+        clearHistoryButton.addEventListener('click', () => {
+            if (isSleeping) {
+                // 這裡我們用簡單的 alert 提示用戶，因為 PWA 沒有內建的 confirm 提示框
+                alert("請先停止目前的睡眠追蹤，才能清除紀錄。");
+                return;
+            }
+            // 這裡使用內建的 confirm，因為這是用戶在瀏覽器環境中的預期操作
+            if (loadSleepHistory().length > 0 && confirm("確定要清除所有睡眠紀錄嗎？此操作無法復原。")) {
+                localStorage.removeItem('sleepHistory');
+                renderHistory();
+            }
+        });
+
+
+        // 應用程式初始化
+        window.onload = checkSessionState;
+
+        // **重要提示：** 由於瀏覽器限制，音訊（Tone.js）必須在用戶點擊按鈕後才能播放。
+        // 這就是為什麼我們在 toggleSound 和 toggleSleepTracking 裡呼叫 Tone.start()。
+
+    </script>
+</body>
+</html>
